@@ -18,7 +18,7 @@ def run_once(script_code: str):
         exec_globals = {}
         exec(script_code, exec_globals)
         output = mystdout.getvalue()
-        return output.strip()
+        return output
     except Exception:
         print(traceback.format_exc())
         return None
@@ -50,7 +50,7 @@ def execute_input_generator(script_code: str, num: int = 10) -> List[str]:
         if time.time() - start_time > num * 2 + 10: 
             break
         out = run_once_with_timeout()
-        if out is not None and out.strip():
+        if out is not None:
             inputs.append(out)
         attempts += 1
             
@@ -73,7 +73,7 @@ def _run_checker_unsafe(checker_code, test_input, user_output, fn_name):
                     found = True
                     break
             if not found:
-                return True # Assume pass if no function found (fallback)
+                return False
         
         checker_fn = exec_globals[fn_name]
         
@@ -94,7 +94,7 @@ def _run_checker_unsafe(checker_code, test_input, user_output, fn_name):
                 # print(user_output)
                 # print(fn_name)
                 pass
-        # If checker crashes, we assume it fails (ignore) to avoid penalizing code for bad checkers.
+        # A checker failure is not a successful check.
         # print(traceback.format_exc())
         return False
 
@@ -108,11 +108,7 @@ def execute_property_checker(checker_code: str, test_input: Any, user_output: An
             result = worker.get(timeout=0.5)
             return result
     except multiprocessing.TimeoutError:
-        # Timeout -> assume bad checker or complex check? 
-        # For safety, if checker times out, we assume it Passed (don't fail the code) or Failed?
-        # If checker is slow, it might be hanging.
-        # property_test_baseline assumed pass on exception.
-        return True
+        return False
     except Exception:
         # print(traceback.format_exc())
-        return True
+        return False

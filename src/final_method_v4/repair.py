@@ -1,327 +1,344 @@
-import json
+"""Curated-test verification and iterative, feedback-guided repair."""
+
+import difflib
 import os
-import ast
-import sys
-import time
-import numpy as np
-from typing import List, Dict, Any
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
 from tqdm import tqdm
-from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from llm_api.llm_api import llm_api_multi_thread
-from prompts.prompts import get_code_refinement_prompt, get_code_refinement_analysis_prompt
-from utils.utils import extract_code_from_response, save_result_to_file
-from evaluation.eval import eval_code, batch_eval_code, format_error_feedback
+from evaluation.eval import eval_code
+from final_method_v4.context import question_with_tests, starter_for_prompt
+from final_method_v4.api import phase_parameters
+from final_method_v4.execution import prepare_case, run_property_checker, task_signature
+from final_method_v4.input_validation import assess_property_inputs
 from final_method_v4.plotting import plot_repair_trajectory
+from llm_api.llm_api import llm_api_multi_thread
+from prompts.prompts import get_code_refinement_analysis_prompt, get_code_refinement_prompt
+from utils.utils import extract_code_from_response, import_result_from_file, save_result_to_file
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else repr(value)
+
+
+def _property_inputs(selected_unit_tests, prop_test_cases):
+    return prop_test_cases or [
+        {"input": test["input"], "output": ""} for test in selected_unit_tests
+    ]
+
+
+def _unit_failure_report(results: List[Dict[str, Any]], tests: List[Dict[str, Any]]) -> str:
+    reports = []
+    for index, test in enumerate(tests):
+        result = results[index] if index < len(results) else {"status": "Not executed"}
+        status = result.get("status", "Not executed")
+        if status == "Accepted":
+            continue
+        parts = [
+            f"Unit test {index + 1}: {status}",
+            f"Input: {_text(test['input'])}",
+            f"Expected output: {_text(test['output'])}",
+        ]
+        if "predict" in result:
+            actual = _text(result["predict"])
+            expected = _text(test["output"])
+            parts.append(f"Actual output: {actual}")
+            if status == "Wrong Answer":
+                difference = "".join(
+                    difflib.unified_diff(
+                        expected.splitlines(keepends=True),
+                        actual.splitlines(keepends=True),
+                        fromfile="expected",
+                        tofile="actual",
+                    )
+                )
+                if difference:
+                    parts.append(f"Difference:\n{difference[:2000]}")
+        if result.get("error_log"):
+            parts.append(f"Exception or discrepancy: {result['error_log']}")
+        if "time" in result:
+            parts.append(f"Execution time: {result['time']:.3f}s")
+        reports.append("\n".join(parts))
+    return "\n\n".join(reports[:5]) + (
+        f"\n... {len(reports) - 5} additional unit failures" if len(reports) > 5 else ""
+    )
+
 
 def check_code_pass_rate(
-    item: Dict[str, Any], 
-    code: str, 
+    item: Dict[str, Any],
+    code: str,
     selected_unit_tests: List[Dict[str, Any]],
     selected_checkers: List[Dict[str, Any]],
-    prop_test_cases: List[Dict[str, Any]]
+    prop_test_cases: List[Dict[str, Any]],
+    input_assessments: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """
-    Run code on selected unit tests and property tests.
-    """
-    error_feedback = ""
-    
-    starter_code = item.get("starter_code", "")
-    test_type = "list_params" if starter_code.strip() else "stdio"
-    fn_name = item.get("fn_name", None)
-    
-    # 1. Unit Tests
-    unit_pass_count = 0
+    test_type, fn_name = task_signature(item)
+    unit_results = []
+    unit_status = "Accepted"
+    if selected_unit_tests:
+        unit_eval = eval_code(
+            code,
+            {"test_cases": selected_unit_tests, "test_type": test_type, "fn_name": fn_name},
+            "already",
+            timeout=6,
+            early_stop=0,
+            truncate_len=-1,
+        )
+        unit_results = unit_eval.get("result_list", [])
+        unit_status = unit_eval.get("status", "Evaluation Error")
+    unit_pass_count = sum(
+        result.get("status") == "Accepted" for result in unit_results
+    )
     total_unit = len(selected_unit_tests)
-    
-    if total_unit > 0:
-        data_case = {
-            "test_cases": selected_unit_tests,
-            "test_type": test_type,
-            "fn_name": fn_name
-        }
-        res = eval_code(code, data_case, "already", timeout=5, early_stop=0)
-        
-        if res.get("result_list"):
-            unit_pass_count = sum(1 for r in res["result_list"] if r.get("status") == "Accepted")
-            
-        if res["status"] != "Accepted":
-            error_feedback += f"Failed on selected unit tests ({unit_pass_count}/{total_unit} passed).\n"
-            error_feedback += format_error_feedback(res)
-            
-    unit_pass_rate = unit_pass_count / total_unit if total_unit > 0 else 1.0
-    
-    # 2. Property Tests
-    st_time = time.time()
-    prop_pass_count = 0
-    total_prop = len(selected_checkers) * len(prop_test_cases)
-    
-    if total_prop > 0:
-        prop_inputs_only = [t["input"] for t in prop_test_cases]
-        
-        data_case_prop = {
-            "test_cases": prop_test_cases,
-            "test_type": test_type,
-            "fn_name": fn_name
-        }
-        
-        res_prop = eval_code(code, data_case_prop, "already", timeout=5, early_stop=0)
-        exec_results = res_prop.get("result_list", [])
-        
-        for i, exec_res in enumerate(exec_results):
-            # if error_feedback: break
-            if time.time() - st_time > 30: break
-            if i >= len(prop_test_cases): break
-            
-            if exec_res.get("status") not in ["Accepted", "Wrong Answer"]:
-                if not error_feedback:
-                    error_feedback += f"Error on property input: {exec_res.get('status')}\n"
-                continue 
-                
-            output = exec_res.get("predict", "")
-            inp = prop_inputs_only[i]
-            
-            real_inp = inp
-            real_out = output
-            
-            if test_type == "list_params":
-                if isinstance(inp, str):
-                    try: real_inp = [json.loads(line) for line in inp.splitlines()]
-                    except: 
-                        try: real_inp = [ast.literal_eval(line) for line in inp.splitlines()]
-                        except: pass
-                
-                if isinstance(output, str):
-                    try: real_out = json.loads(output)
-                    except: 
-                        try: real_out = ast.literal_eval(output)
-                        except: pass
-            
-            # Execute checkers
-            input_pass_all_checkers = True
-            for checker in selected_checkers:
-                checker_code = checker.get("code", "")
-                if not checker_code:
-                    continue
-                    
-                try:
-                    from utils.execution import execute_property_checker
-                    checker_res = execute_property_checker(checker_code, real_inp, real_out)
-                    if test_type == "list_params" and isinstance(real_inp, list) and len(inp.split("\n")) == 1:
-                        checker_res = execute_property_checker(checker_code, real_inp[0], real_out)
-                        
-                    if checker_res:
-                        prop_pass_count += 1
-                    else:
-                        input_pass_all_checkers = False
-                except:
-                    input_pass_all_checkers = False
-                    
-            if not input_pass_all_checkers and not error_feedback:
-                error_feedback += f"Failed property checks on input:\n{inp}\nOutput:\n{output}\n"
+    feedback = []
+    if total_unit and unit_pass_count != total_unit:
+        feedback.append(f"Unit tests passed: {unit_pass_count}/{total_unit}.")
+        if not unit_results:
+            feedback.append(f"Unit execution failed: {unit_status}")
+        else:
+            feedback.append(_unit_failure_report(unit_results, selected_unit_tests))
 
-    prop_pass_rate = prop_pass_count / total_prop if total_prop > 0 else 1.0
-    passed = (unit_pass_rate == 1.0) and (prop_pass_rate == 1.0)
-    
+    # Validity is assessed before execution, never inferred from a code failure.
+    property_inputs = _property_inputs(selected_unit_tests, prop_test_cases)
+    if input_assessments is None:
+        input_assessments = assess_property_inputs(item, property_inputs, test_type)
+    if len(input_assessments) != len(property_inputs) or any(
+        assessment.get("input") != case.get("input")
+        for case, assessment in zip(property_inputs, input_assessments)
+    ):
+        raise ValueError("Property input assessments do not match the fixed input set")
+    excluded_inputs = [a for a in input_assessments if a["status"] == "invalid"]
+    active = [
+        (case, assessment)
+        for case, assessment in zip(property_inputs, input_assessments)
+        if assessment["status"] != "invalid"
+    ]
+    # Unresolved checks remain in this fixed denominator; they are not passes.
+    total_prop = len(active) * len(selected_checkers)
+    prop_pass_count = 0
+    prop_failures = []
+    inconclusive_inputs = []
+    execution_failures = []
+    if selected_checkers and active:
+        execution = eval_code(
+            code,
+            {"test_cases": [case for case, _ in active], "test_type": test_type, "fn_name": fn_name},
+            "already",
+            timeout=6,
+            early_stop=0,
+            truncate_len=-1,
+        )
+        execution_results = execution.get("result_list", [])
+        for input_index, (case, assessment) in enumerate(active):
+            result = (
+                execution_results[input_index]
+                if input_index < len(execution_results)
+                else {"status": execution.get("status", "Not executed")}
+            )
+            status = result.get("status", "Not executed")
+            if status not in ("Accepted", "Wrong Answer") or "predict" not in result:
+                detail = (
+                    f"Property input {input_index + 1}: {_text(case['input'])}; "
+                    f"program status: {status}; detail: {result.get('error_log', '')}; "
+                    f"execution time: {result.get('time', 0):.3f}s"
+                )
+                program_failed = status.startswith((
+                    "Runtime Error", "Time Limit Exceeded", "Memory Limit Exceeded",
+                    "Compilation Error", "Compile Error",
+                ))
+                if assessment["status"] == "valid" and program_failed:
+                    execution_failures.append(
+                        "Program execution failed on an input accepted by the task "
+                        "input validator.\n" + detail
+                    )
+                else:
+                    inconclusive_inputs.append(
+                        "Unresolved property check; do not assume the input is invalid "
+                        "or that the check passed. Verify the input constraints and "
+                        "execution status before diagnosing the candidate.\n"
+                        f"Input assessment: {assessment['status']}; {assessment['reason']}\n"
+                        + detail
+                    )
+                continue
+            test_input, program_output = prepare_case(
+                case["input"], result["predict"], test_type
+            )
+            for checker in selected_checkers:
+                passed, error = run_property_checker(
+                    checker["code"], test_input, program_output
+                )
+                prop_pass_count += int(passed)
+                if not passed:
+                    prop_failures.append(
+                        f"Property violation: {checker.get('property_desc', '')}\n"
+                        f"Input: {_text(case['input'])}\n"
+                        f"Input validity: {assessment['status']}\n"
+                        f"Program output: {_text(result['predict'])}\n"
+                        f"Checker detail: {error or 'The semantic assertion returned False.'}"
+                    )
+        if prop_pass_count != total_prop:
+            feedback.append(f"Property checks passed: {prop_pass_count}/{total_prop}.")
+            feedback.extend(prop_failures[:5])
+            if len(prop_failures) > 5:
+                feedback.append(f"... {len(prop_failures) - 5} additional property failures")
+            feedback.extend(execution_failures[:5])
+            feedback.extend(inconclusive_inputs[:5])
+
+    total = total_unit + total_prop
+    passed_count = unit_pass_count + prop_pass_count
+    if not total:
+        feedback.append("No curated tests were available for verification.")
     return {
-        "unit_pass_rate": unit_pass_rate,
-        "prop_pass_rate": prop_pass_rate,
-        "passed": passed,
-        "error_feedback": error_feedback
+        "unit_pass_rate": unit_pass_count / total_unit if total_unit else 1.0,
+        "prop_pass_rate": prop_pass_count / total_prop if total_prop else 1.0,
+        "test_pass_rate": passed_count / total if total else 0.0,
+        "test_count": total,
+        "passed": total > 0 and passed_count == total,
+        "unit_pass_count": unit_pass_count,
+        "unit_test_count": total_unit,
+        "property_pass_count": prop_pass_count,
+        "property_test_count": total_prop,
+        "property_input_validation": input_assessments,
+        "excluded_property_inputs": excluded_inputs,
+        "property_execution_failures": execution_failures,
+        "inconclusive_property_inputs": inconclusive_inputs,
+        "error_feedback": "\n\n".join(feedback),
     }
 
-def run_private_test(config: Dict[str, Any], dataset: List[Dict[str, Any]], code_key: str = "best_code") -> List[Dict[str, Any]]:
-    print(f"Running private evaluation on {code_key}...")
-    code_list = [item.get(code_key, "") for item in dataset]
-    data_case_list = [item.get("raw_data") for item in dataset]
-    
-    results = batch_eval_code(
-        code_list,
-        data_case_list,
-        dataset_type=config["dataset_type"],
-        worker_num=config["eval_worker_num"],
-        early_stop=True
-    )
-    
-    return results
 
-def worker_check(args):
-    idx, item, code = args
-    selected_unit = item.get("selected_unit_tests", [])
-    selected_props = item.get("selected_property_checkers", [])
-    prop_cases = item.get("property_test_cases", [])
-    
-    res = check_code_pass_rate(item, code, selected_unit, selected_props, prop_cases)
-    return idx, res
+def worker_check(args: Tuple[int, Dict[str, Any], str]) -> Tuple[int, Dict[str, Any]]:
+    index, item, code = args
+    result = check_code_pass_rate(
+        item,
+        code,
+        item.get("selected_unit_tests", []),
+        item.get("selected_property_checkers", []),
+        item.get("property_test_cases", []),
+        item.get("property_input_validation"),
+    )
+    return index, result
+
+
+def _verify(
+    config: Dict[str, Any], tasks: List[Tuple[int, Dict[str, Any], str]]
+) -> Dict[int, Dict[str, Any]]:
+    if not tasks:
+        return {}
+    workers = max(1, int(config.get("eval_worker_num", 32)))
+    with ProcessPoolExecutor(max_workers=workers) as executor:
+        return dict(
+            tqdm(
+                executor.map(worker_check, tasks),
+                total=len(tasks),
+                desc="Verifying generated code",
+            )
+        )
+
+
+def _append_history(history: Dict[str, List[float]], dataset: List[Dict[str, Any]]) -> None:
+    if not dataset:
+        return
+    for key, result_key in (
+        ("unit_pass_rate", "unit_pass_rate"),
+        ("prop_pass_rate", "prop_pass_rate"),
+        ("test_pass_rate", "test_pass_rate"),
+    ):
+        history[key].append(
+            sum(item["last_check_res"][result_key] for item in dataset) / len(dataset)
+        )
+
 
 def repair_loop(config: Dict[str, Any], dataset: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    print(f"\n[Final Method V4] Repair Loop...")
-    output_dir = os.path.join(config["output_dir"], "final_method_v4")
+    output_dir = Path(config["output_dir"]) / "final_method_v4"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    final_file = output_dir / "step4_repair.jsonl"
+    if config.get("continue_existing") and final_file.exists():
+        import_result_from_file(dataset, str(final_file))
+        return dataset
+    if not dataset:
+        return dataset
 
-    save_result_to_file(dataset, os.path.join(output_dir, "step4.5_repair.jsonl"))
-    
+    # Freeze input classifications before the initial candidate is evaluated.
     for item in dataset:
+        test_type, _ = task_signature(item)
+        cases = _property_inputs(
+            item.get("selected_unit_tests", []), item.get("property_test_cases", [])
+        )
+        item["property_input_validation"] = assess_property_inputs(item, cases, test_type)
+
+    initial = _verify(
+        config,
+        [(index, item, item.get("generated_code", "")) for index, item in enumerate(dataset)],
+    )
+    history: Dict[str, List[float]] = {
+        "unit_pass_rate": [], "prop_pass_rate": [], "test_pass_rate": []
+    }
+    for index, item in enumerate(dataset):
+        result = initial[index]
+        item["last_check_res"] = result
+        item["check_res_iter0"] = result
         item["best_code"] = item.get("generated_code", "")
-        item["best_score"] = -1.0
-        
-    history = {
-        "unit_pass_rate": [],
-        "prop_pass_rate": [],
-        "private_pass_rate": []
-    }
-        
-    print("\n--- Repair Round 0 (Initial) ---")
-    tasks = []
-    for i, item in enumerate(dataset):
-        tasks.append((i, item, item["generated_code"]))
-        
-    results_map = {}
-    with ProcessPoolExecutor(max_workers=config["eval_worker_num"]) as executor:
-        for idx, res in tqdm(executor.map(worker_check, tasks), total=len(tasks)):
-            results_map[idx] = res
-            
-    avg_unit = 0
-    avg_prop = 0
-    
-    for i, item in enumerate(dataset):
-        res = results_map[i]
-        item["last_check_res"] = res
-        item["check_res_iter0"] = res
-        
-        score = (res["unit_pass_rate"] + res["prop_pass_rate"]) / 2
-        item["best_score"] = score
-        
-        avg_unit += res["unit_pass_rate"]
-        avg_prop += res["prop_pass_rate"]
-        
-    history["unit_pass_rate"].append(avg_unit / len(dataset))
-    history["prop_pass_rate"].append(avg_prop / len(dataset))
-    
-    private_result = run_private_test(config, dataset, "best_code")
-    acc = 0.0
-    for idx, res in enumerate(private_result):
-        if res["status"] == "Accepted": acc += 1.0
-    history["private_pass_rate"].append(acc / len(dataset))
-    
-    max_rounds = config.get("max_iterations", 5)
-    api_params = {
-        "model": config["model_name"],
-        "temperature": config["temperature"],
-        "top_p": config["top_p"],
-        "max_tokens": config["max_tokens"]
-    }
-    
-    for round_idx in range(max_rounds):
-        print(f"\n--- Repair Round {round_idx + 1}/{max_rounds} ---")
-        
-        repair_indices = []
-        analysis_prompts = []
-        
-        for i, item in enumerate(dataset):
-            res = item["last_check_res"]
-            # If a problem has passed all tests, we don't need to fix it, just carry over the code
-            if not res["passed"]:
-                repair_indices.append(i)
-                code_to_fix = item.get(f"repaired_code_iter{round_idx}" if round_idx > 0 else "generated_code", "")
-                
-                analysis_prompt = get_code_refinement_analysis_prompt(
-                    item["question_content"],
-                    item.get("starter_code", ""),
-                    code_to_fix,
-                    res.get("error_feedback", "")
-                )
-                analysis_prompts.append(analysis_prompt)
-            else:
-                # Carry over passing code directly
-                code_to_carry = item.get(f"repaired_code_iter{round_idx}" if round_idx > 0 else "generated_code", "")
-                item[f"repaired_code_iter{round_idx+1}"] = code_to_carry
-                item[f"check_res_iter{round_idx+1}"] = res
-                
-        if not repair_indices:
-            print("All passed! Stopping.")
-            # Pad history for remaining rounds
-            for _ in range(round_idx, max_rounds):
-                history["unit_pass_rate"].append(history["unit_pass_rate"][-1])
-                history["prop_pass_rate"].append(history["prop_pass_rate"][-1])
-                history["private_pass_rate"].append(history["private_pass_rate"][-1])
+        item["best_score"] = result["test_pass_rate"]
+    _append_history(history, dataset)
+
+    params = phase_parameters(config, 0)
+    workers = max(1, int(config.get("eval_worker_num", 32)))
+    max_iterations = max(0, int(config.get("max_iterations", 5)))
+    for iteration in range(1, max_iterations + 1):
+        failing = [
+            index for index, item in enumerate(dataset)
+            if item["last_check_res"]["test_count"] and not item["last_check_res"]["passed"]
+        ]
+        if not failing:
             break
-            
-        print(f"Requesting Analysis for {len(repair_indices)} codes...")
-        analysis_responses = llm_api_multi_thread(analysis_prompts, api_params, 32)
-        
-        repair_prompts = []
-        for j, idx in enumerate(repair_indices):
-            item = dataset[idx]
-            res = item["last_check_res"]
-            code_to_fix = item.get(f"repaired_code_iter{round_idx}" if round_idx > 0 else "generated_code", "")
-            
-            # Use analysis inside the repair prompt by passing it as refine_tips
-            repair_prompt = get_code_refinement_prompt(
-                item["question_content"],
-                item.get("starter_code", ""),
-                code_to_fix,
-                res.get("error_feedback", ""),
-                refine_tips=analysis_responses[j]
+        analysis_prompts = [
+            get_code_refinement_analysis_prompt(
+                question_with_tests(dataset[index]),
+                starter_for_prompt(dataset[index]),
+                dataset[index].get(f"repaired_code_iter{iteration - 1}", dataset[index]["generated_code"]),
+                dataset[index]["last_check_res"]["error_feedback"],
             )
-            repair_prompts.append(repair_prompt)
-            
-        print(f"Requesting Code Repair for {len(repair_indices)} codes...")
-        repair_responses = llm_api_multi_thread(repair_prompts, api_params, 32)
-        
-        for j, idx in enumerate(repair_indices):
-            item = dataset[idx]
-            new_code = extract_code_from_response(repair_responses[j])
-            item[f"repaired_code_iter{round_idx+1}"] = new_code
-            
+            for index in failing
+        ]
+        analyses = llm_api_multi_thread(analysis_prompts, params, workers)
+        repair_prompts = [
+            get_code_refinement_prompt(
+                question_with_tests(dataset[index]),
+                starter_for_prompt(dataset[index]),
+                dataset[index].get(f"repaired_code_iter{iteration - 1}", dataset[index]["generated_code"]),
+                dataset[index]["last_check_res"]["error_feedback"],
+                refine_tips=analyses[offset] or "",
+            )
+            for offset, index in enumerate(failing)
+        ]
+        repairs = llm_api_multi_thread(repair_prompts, params, workers)
         tasks = []
-        for idx in repair_indices:
-            item = dataset[idx]
-            code = item[f"repaired_code_iter{round_idx+1}"]
-            tasks.append((idx, item, code))
-            
-        results_map = {}
-        if tasks:
-            with ProcessPoolExecutor(max_workers=config["eval_worker_num"]) as executor:
-                for idx, res in tqdm(executor.map(worker_check, tasks), total=len(tasks)):
-                    results_map[idx] = res
-                    
-        avg_unit = 0
-        avg_prop = 0
-        
-        for i, item in enumerate(dataset):
-            if i in repair_indices:
-                res = results_map[i]
-                item["last_check_res"] = res
-                item[f"check_res_iter{round_idx+1}"] = res
-                
-                score = (res["unit_pass_rate"] + res["prop_pass_rate"]) / 2
-                if score >= item["best_score"]:
-                    item["best_score"] = score
-                    item["best_code"] = item[f"repaired_code_iter{round_idx+1}"]
+        for index, response in zip(failing, repairs):
+            code = extract_code_from_response(response or "")
+            dataset[index][f"repaired_code_iter{iteration}"] = code
+            tasks.append((index, dataset[index], code))
+        results = _verify(config, tasks)
+        for index, item in enumerate(dataset):
+            if index in results:
+                result = results[index]
+                item["last_check_res"] = result
+                item[f"check_res_iter{iteration}"] = result
+                if result["test_pass_rate"] > item["best_score"]:
+                    item["best_score"] = result["test_pass_rate"]
+                    item["best_code"] = item[f"repaired_code_iter{iteration}"]
             else:
-                res = item["last_check_res"]
-                
-            avg_unit += res["unit_pass_rate"]
-            avg_prop += res["prop_pass_rate"]
-            
-        history["unit_pass_rate"].append(avg_unit / len(dataset))
-        history["prop_pass_rate"].append(avg_prop / len(dataset))
-        
-        private_result = run_private_test(config, dataset, "best_code")
-        acc = 0.0
-        for idx, res in enumerate(private_result):
-            if res["status"] == "Accepted": acc += 1.0
-            dataset[idx][f"private_test_result_iter{round_idx+1}"] = res["score"]
-            dataset[idx][f"private_test_status_iter{round_idx+1}"] = res["status"]
-            
-        history["private_pass_rate"].append(acc / len(dataset))
-        print(f"Private pass rate: {history['private_pass_rate'][-1]}")
-        
-        save_result_to_file(dataset, os.path.join(output_dir, f"step4_repair_round{round_idx+1}.jsonl"))
-        
+                item[f"repaired_code_iter{iteration}"] = item.get(
+                    f"repaired_code_iter{iteration - 1}", item["generated_code"]
+                )
+                item[f"check_res_iter{iteration}"] = item["last_check_res"]
+        _append_history(history, dataset)
+        save_result_to_file(
+            dataset, str(output_dir / f"step4_repair_round{iteration}.jsonl"),
+            truncate_len=1000000000,
+        )
+
     plot_repair_trajectory(config, history)
-    save_result_to_file(dataset, os.path.join(output_dir, "step4_repair.jsonl"))
+    save_result_to_file(dataset, str(final_file), truncate_len=1000000000)
     return dataset

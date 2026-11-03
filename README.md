@@ -1,55 +1,57 @@
-# Property Code Generation Evaluation
+# TCG: Test-Driven Code Generation
 
-这个项目用于批量运行代码生成评测。入口脚本是 `run.py`，它会读取 `.env` 中的 API 配置，然后依次调用 `src/main.py` 处理配置好的数据集。
+TCG combines diverse test generation, cross-validation and test selection, test-guided code generation, and iterative repair. The implementation is in [`src/final_method_v4/`](src/final_method_v4/), with prompts in [`src/prompts/prompts.py`](src/prompts/prompts.py).
 
-## 配置环境变量
+## Setup
 
-先从模板创建本地配置文件：
+Use Python 3.10 or later on Linux. Run the following commands from this directory:
 
 ```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 cp .env.template .env
 ```
 
-然后在 `.env` 中填写真实配置：
+Set `BASE_URL`, `API_KEY`, and `MODEL_NAME` in `.env` for an OpenAI-compatible Chat Completions endpoint. The model name must match the identifier accepted by that endpoint. Proxy settings are optional.
 
-```bash
-BASE_URL=https://example.com/v1
-API_KEY=your-api-key
-MODEL_NAME=your-model-name
-HTTP_PROXY=
-HTTPS_PROXY=
-```
+Prepare a local JSONL input file in the format expected by the corresponding loader in [`src/dataset_preprocess.py`](src/dataset_preprocess.py). Repository-level tasks also require their benchmark-specific environments and resources.
 
-`BASE_URL` 和 `API_KEY` 会被 `src/llm_api/llm_api.py` 读取，用于调用 OpenAI-compatible Chat Completions API。`MODEL_NAME` 会作为 `--model_name` 参数传给 `src/main.py`。
+## Run TCG
 
-如果需要代理，可以填写 `HTTP_PROXY` 和 `HTTPS_PROXY`。如果不需要代理，保留为空或删除这两行即可。
-
-## 运行
+Set `DATASET_CONFIGS` in [`run.py`](run.py) to your local input paths and dataset types, then run:
 
 ```bash
 python run.py
 ```
 
-`run.py` 当前默认运行以下数据集：
+The launcher uses `final_method_v4`. Its listed input paths are local examples and can be changed to the files you prepared.
 
-- `datasets/apps/apps100.jsonl`，类型为 `apps`
-- `datasets/codecontests/codecontests100.jsonl`，类型为 `codecontests`
+To select an explicit output directory for a single run, load the same environment variables and invoke the entry point directly:
 
-默认方法为 `pass_k_baseline`，主要参数包括：
+```bash
+set -a
+source .env
+set +a
+python src/main.py \
+  --dataset_path datasets/apps/apps100.jsonl \
+  --dataset_type apps \
+  --model_name "$MODEL_NAME" \
+  --method final_method_v4 \
+  --temperature 0 \
+  --top_p 0.95 \
+  --max_tokens 8192 \
+  --eval_worker_num 32 \
+  --max_iterations 5 \
+  --unit_test_num 25 \
+  --property_test_num 25 \
+  --output_dir runs/apps/run1
+```
 
-- `temperature=0`
-- `top_p=0.95`
-- `max_tokens=8192`
-- `eval_worker_num=32`
-- `max_iterations=5`
+Replace the input path and dataset type as needed. Use a separate output directory for each independent run.
 
-输出默认写入 `src/output/<model_name>/<dataset_name>/`。
+The core method uses temperature `0.8` for test generation and `0` for code generation and repair. For Claude model identifiers, it omits the temperature parameter and uses the provider's default. These phase-specific settings take precedence over `--temperature`. The default repair budget is five iterations. `--unit_test_num` and `--property_test_num` specify candidate generation counts, each defaulting to 25; the number of selected tests is determined by cross-validation scores and Otsu thresholding.
 
-## 调整实验
+## Outputs
 
-可以在 `run.py` 中修改：
-
-- `DATASET_CONFIGS`：选择要评测的数据集
-- `BASE_COMMAND`：调整生成参数、评测方法和迭代次数
-
-`src/main.py` 支持的数据集类型包括 `humaneval`、`mbpp`、`apps`、`codecontests`、`livecodebench`、`usaco` 和 `repoexec`。
+Without `--output_dir`, outputs are written to `src/output/<model_name>/<input_file_stem>/`, with slashes in the model name replaced by underscores. The output directory contains `final_dataset.jsonl`; its `final_method_v4/` subdirectory contains generated tests, selection results, repair records, final evaluation results, and `metrics.json`. The metrics file reports `pass_at_1` and `avg_pass_ratio` on the `[0, 1]` scale.

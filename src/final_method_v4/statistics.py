@@ -294,7 +294,7 @@ def worker_statistics(args):
                     unit_test_correctness.append(status == "Accepted")
                     is_ut_selected.append(t in selected_units)
                     
-                    if status not in ["Time Limit Exceeded", "Runtime Error", "Memory Limit Exceeded", "Evaluation Error"]:
+                    if status == "Accepted":
                         err, covered = run_test_coverage(gt_path, t["input"], fn_name if test_type != "stdio" else None)
                         if not err:
                             unit_test_coverage_lines.append(list(covered.intersection(total_statements)))
@@ -402,4 +402,3 @@ def test_statistics(config: Dict[str, Any], dataset: List[Dict[str, Any]]) -> Li
     plot_test_statistics(config, dataset)
     
     return dataset
-

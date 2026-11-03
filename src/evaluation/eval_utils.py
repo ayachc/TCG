@@ -185,6 +185,7 @@ def compare_complex(a, b, rel_tol=1e-6, truncate_len=100):
                 compare_complex(x, y, rel_tol, truncate_len)
             except Exception as e:
                 assert False, f"Element mismatch on index {i} in list:\n{repr(e)}"
+        return True
     # 处理字典类型
     if isinstance(a, dict):
         assert a.keys() == b.keys(), f"Key mismatch in dict: \nRead: {truncatefn(a.keys(),truncate_len)}\nExpected: {truncatefn(b.keys(),truncate_len)}"
@@ -193,6 +194,7 @@ def compare_complex(a, b, rel_tol=1e-6, truncate_len=100):
                 compare_complex(a[k], b[k], rel_tol, truncate_len)
             except Exception as e:
                 assert False, f"Value mismatch on key \"{truncatefn(k,truncate_len)}\" in dict:\n{repr(e)}"
+        return True
     # 其他类型直接比较
     assert a == b, f"Value mismatch: {type(a)} vs {type(b)}:\nRead: {truncatefn(a,truncate_len)}\nExpected: {truncatefn(b,truncate_len)}"
     return True
@@ -272,31 +274,31 @@ def run_single_test_case(code, method, compiled_sol, test_case = {}, test_type =
         signal.alarm(0)
         if "timeout" in repr(e).lower():
             result["status"] = "Time Limit Exceeded"
+            result["error_log"] = f"{type(e).__name__}: execution exceeded {timeout}s"
         elif "memory" in repr(e).lower():
             result["status"] = "Memory Limit Exceeded"
+            result["error_log"] = f"{type(e).__name__}: {e}"
         else:
-            try:
-                exc_type, exc_value, exc_tb = sys.exc_info()
-                extracted_traceback = traceback.extract_tb(exc_tb)
-                last_frame = extracted_traceback[-1]
-                if last_frame.filename != "<string>":
-                    assert False, "last_frame.filename != '<string>'"
-                # 行号的获取是准确的
-                error_lineno = last_frame.lineno
-                
-                # --- 这是修正的部分 ---
-                # 我们手动从原始字符串中根据行号获取代码
-                code_lines = code.splitlines() if test_type != "assert" else test_case["input"].splitlines()
-                # 检查行号是否在有效范围内，然后获取代码（列表索引是行号-1）
-                error_line_code = "not found"
-                if 0 < error_lineno <= len(code_lines):
-                    error_line_code = code_lines[error_lineno - 1]
-            except:
-                error_line_code = "not found"
-                pass
+            extracted = traceback.extract_tb(e.__traceback__)
+            code_frame = next(
+                (frame for frame in reversed(extracted) if frame.filename == "<string>"),
+                extracted[-1] if extracted else None,
+            )
+            error_lineno = code_frame.lineno if code_frame else None
+            code_lines = code.splitlines() if test_type != "assert" else test_case["input"].splitlines()
+            error_line_code = (
+                code_lines[error_lineno - 1]
+                if error_lineno is not None and 0 < error_lineno <= len(code_lines)
+                else "not found"
+            )
             result["status"] = "Runtime Error"
-            result["error_log"] = f"error information: {repr(e)}"
-            result["error_log"] += f"\nerror line code: {error_line_code}"
+            result["exception_type"] = type(e).__name__
+            result["error_line_number"] = error_lineno
+            result["error_log"] = (
+                f"{type(e).__name__}: {e}\n"
+                f"Error line: {error_lineno}; source: {error_line_code}\n"
+                f"Traceback:\n{traceback.format_exc()}"
+            )
         return result
     finally:
         signal.alarm(0)

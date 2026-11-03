@@ -6,16 +6,16 @@ class PromptConstants:
 
 
 reference_properties = [
-    "Input/Output Relation: The output must strictly adhere to the format specified in the problem description. The scale of the output should be proportional to the scale of the input.",
-    "Bounds Compliance: All numerical values ​​in the output must be within the logical or problem-specified bounds. For example, they must be non-negative or within a certain modulo range.",
-    "Differential Testing: Write a simple but guaranteed-correct brute-force algorithm (Oracle) to obtain a highly reliable expected output by executing this algorithm on the input, and then check if it matches the result of the main algorithm.",
-    "Invariants: Certain key quantities or relationships remain constant during the execution of the algorithm or after a series of operations.",
-    "Monotonicity: A certain part of the result exhibits a monotonically increasing or decreasing trend.",
-    "Construction Validity: The solution to the problem may be very clever and difficult to conceive, but verifying whether a given solution satisfies all the problem conditions is usually much simpler. Therefore, a simple piece of code can be written to verify whether the output conforms to the problem requirements.",
-    "Metamorphic Relations: Even if the exact answer of f(input) is unknown, we know that if a transformation T_in is applied to the input, the output f(input) should also undergo a predictable corresponding transformation.",
-    "Reversibility: An operation or transformation f(x) has an inverse operation g(x) such that g(f(x)) equals the original input x.",
-    "Idempotence: Performing a certain operation once or many times yields exactly the same result.",
-    "Boundary and Degenerate Cases: Check whether the algorithm produces logically consistent solutions when handling extreme, minimal, or specially structured inputs.",
+    "Input/Output Relation: Output elements satisfy the required membership and occurrence constraints relative to the input.",
+    "Value Constraints: Individual output values satisfy problem-specific bounds and semantic conditions, such as valid indices or primality.",
+    "Differential Testing: Within a tractable bounded input domain, compare the given output with a reference result computed by an independent brute-force algorithm.",
+    "Invariants: Conservation relations required by the specification hold between the input and final output.",
+    "Monotonicity: Values within a single output follow the increasing or decreasing order required by the specification.",
+    "Construction Validity: A returned construction satisfies the feasibility constraints specified by the problem.",
+    "Output Structure: The output follows the required format, fields, number of elements, and dimensions.",
+    "Reversibility: For reversible transformations, applying an independently implemented inverse operation to the output reconstructs the original input.",
+    "Output Self-Consistency: Related output fields or components agree, such as a reported objective value matching the value calculated from the returned construction.",
+    "Boundary and Degenerate Cases: For inputs satisfying a specified boundary or degenerate condition, the output satisfies the corresponding expected result or semantic constraint.",
 ]
 
 
@@ -99,7 +99,7 @@ def get_simple_test_case_prompt(question_content: str, starter_code: str = None,
     prompt += "There is a question (problem specification) and user has written a solution code. "
     prompt += "But the code may be wrong and need some input and expected output to verify it. "
     prompt += "You will first analyze the problem specification, then give a concise (at most 2-3 sentences) textual explanation of problem perpose and input-output specification. "
-    prompt += "Then you will generate exactly {test_num} pairs of inputs and outputs that matches the specification to verify the code. "
+    prompt += f"Then you will generate exactly {test_num} pairs of inputs and outputs that matches the specification to verify the code. "
 
     if generate_method == "divide":
         prompt += "Your should generate the input by randomly choosing the following test division strategy:\n1. Basic cases\n2. Corner cases\n3. Edge cases\n4. Boundary cases\n5. Other special cases base on problem specification. "
@@ -318,4 +318,3 @@ def check_property(test_input, user_code_output) -> bool:
     prompt += "\n### Answer:\n\n"
     
     return prompt
-

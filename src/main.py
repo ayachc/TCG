@@ -5,11 +5,7 @@ from pathlib import Path
 import os
 from dataset_preprocess import preprocess_dataset
 from code_generation import generate_code, generate_code_eval
-from private_test_baseline import run_private_test_baseline
-from pass_k_baseline import run_pass_k_baseline
 from final_method_v4.main import run_final_method_v4
-from public_test_baseline import run_public_test_baseline
-from normal_test_baseline import run_normal_test_baseline
 
 
 def main():
@@ -41,16 +37,16 @@ def main():
                         help="是否继续之前的实验（如果设置则继续，否则从头开始）")
     parser.add_argument("--method", type=str, required=True,
                         help="选择运行的算法方法")
-    parser.add_argument("--max_iterations", type=int, default=2,
+    parser.add_argument("--max_iterations", type=int, default=5,
                         help="最大迭代次数")
     parser.add_argument("--pass_k_samples", type=int, default=10,
                         help="pass@k采样的样本数量")
     
     # Final Method specific arguments
-    parser.add_argument("--unit_test_num", type=int, default=50,
-                        help="选择的单元测试数量")
+    parser.add_argument("--unit_test_num", type=int, default=25,
+                        help="生成的候选单元测试数量（筛选后数量由阈值决定）")
     parser.add_argument("--property_test_num", type=int, default=25,
-                        help="选择的属性测试数量")
+                        help="生成的候选属性测试数量（筛选后数量由阈值决定）")
     
     # 解析参数
     args = parser.parse_args()
@@ -109,7 +105,7 @@ def main():
             dataset = [json.loads(line) for line in f]
     except Exception as e:
         print(f"数据集加载失败：{e}")
-        return
+        raise SystemExit(1) from e
     print(f"数据集加载完成，共 {len(dataset)} 条数据\n")
     
     # 步骤2: 预处理数据集
@@ -119,7 +115,16 @@ def main():
         dataset_type=config["dataset_type"]
     )
 
+    if config["method"] == "final_method_v4":
+        print(f"\n[步骤3] 运行Final Method V4...")
+        dataset = run_final_method_v4(config=config, dataset=dataset)
+        with open(os.path.join(config["output_dir"], "final_dataset.jsonl"), "w") as f:
+            for data_case in dataset:
+                f.write(json.dumps(data_case, ensure_ascii=False) + "\n")
+        return
+
     if config["method"] == "pass_k_baseline":
+        from pass_k_baseline import run_pass_k_baseline
         dataset = run_pass_k_baseline(config, dataset)
         return
     
@@ -135,6 +140,7 @@ def main():
     
     # 步骤5 (可选): 运行Private Test方法
     if config["method"] == "private_test":
+        from private_test_baseline import run_private_test_baseline
         print(f"\n[步骤5] 运行Private Test方法（基于私有测试用例的迭代改进）...")
         dataset = run_private_test_baseline(
             config=config,
@@ -142,17 +148,9 @@ def main():
         )
         print("\nPrivate Test方法任务完成！")
 
-    # 步骤 (可选): 运行Final Method V4
-    if config["method"] == "final_method_v4":
-        print(f"\n[步骤] 运行Final Method V4（实验框架v4）...")
-        dataset = run_final_method_v4(
-            config=config,
-            dataset=dataset
-        )
-        print("\nFinal Method V4任务完成！")
-
     # 步骤 (可选): 运行Public Test Baseline
     if config["method"] == "public_test_baseline":
+        from public_test_baseline import run_public_test_baseline
         print(f"\n[步骤] 运行Public Test Baseline（公开测试基准）...")
         dataset = run_public_test_baseline(
             config=config,
@@ -162,6 +160,7 @@ def main():
 
     # 步骤 (可选): 运行Normal Test Baseline
     if config["method"] == "normal_test_baseline":
+        from normal_test_baseline import run_normal_test_baseline
         print(f"\n[步骤] 运行Normal Test Baseline（生成测试基准）...")
         dataset = run_normal_test_baseline(
             config=config,

@@ -1,0 +1,6 @@
+# Core TCG runtime dependencies.
+openai
+tqdm
+numpy
+matplotlib
+coverage
